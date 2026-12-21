@@ -75,10 +75,15 @@ function mockEA() {
   const manifest = JSON.parse(content.get(`${genericPath}/Assets/Reader/book.json`)); assert.equal(manifest.units.length, 2); assert(manifest.units.every(unit => !unit.markdown));
   manifest.units[0].guidePath = `${genericPath}/Assets/Reader/带读.md`;
   manifest.units[0].guideHeading = "第一章 解说";
+  manifest.units[0].practice = { ask: "请判断。", check: "请核对。", retry: "换个例子。", compare: "再对照。" };
   content.set(`${genericPath}/Assets/Reader/book.json`, JSON.stringify(manifest));
   const book = await plugin.readBook(genericPath); assert.equal(book.units.length, 2); assert.equal(book.units[0].segments.filter(segment => segment.type === "e").length, 1);
   assert.equal(book.units[0].guidePath, manifest.units[0].guidePath, "Rescan preserves optional guide metadata");
   assert.equal(book.units[0].guideHeading, manifest.units[0].guideHeading, "Rescan preserves the chapter heading of a shared guide");
+  assert.deepEqual(book.units[0].practice, manifest.units[0].practice, "Rescan retains optional practice fields");
+  assert.equal(h.resolveUnit(book, book.units[1].path), book.units[1]);
+  assert.equal(h.resolveUnit(book, "10 第二章"), book.units[1]);
+  assert.equal(h.resolveUnit(book, "../10 第二章"), undefined);
   const example = book.units[0].segments.find(segment => segment.type === "e"), target = h.explicitDescriptionRelation(book.units[0], example); assert(target && target.title === "规则");
   assert.equal(h.explicitDescriptionRelation({ segments: [target, { ...target, id: "duplicate" }] }, example), null);
   const metadataExample = { ...example, relation: "" }, metadataUnit = { segments: [target, metadataExample], relations: [{ from: metadataExample.id, to: target.id }] };
@@ -132,6 +137,8 @@ function mockEA() {
   assert(preparedLabels.markdown.startsWith("```md\n#d 代码标签\n``` still a code line\n#e 仍是代码\n```"));
   assert(preparedLabels.markdown.includes("# 标题 `代码片段`"), "Inline code inside a real heading stays intact");
   assert.equal(h.parseModevolLine("#s 普通标签"), null); assert.equal(h.parseModevolLine("#q 普通标签"), null); assert.equal(h.parseModevolLine("#v 检验").type, "v");
+  assert.equal(h.parseModevolLine("#d 温度").tagName, "抽象描述");
+  assert.equal(h.parseModevolLine("#t 两杯水").tagName, "类比／对比");
   assert.equal(book.units[1].pdfStart, null); assert.equal(book.author, "测试材料");
   plugin.stateFor(genericPath).positions[book.units[0].id] = { top: 100, segmentId: target.id, offset: 5 }; assert.equal(plugin.stateFor(fixtureBookPath).positions["01"].top, 2373);
   content.set(draft.units[0].path, content.get(draft.units[0].path) + "\n保存后新增正文。\n");
@@ -433,6 +440,19 @@ function mockEA() {
   await h.ReaderView.prototype.suppressDuplicatedFigureCaptions.call(captionView); assert(!captionHidden); assert.equal(captionArticle.dataset.suppressedFigureCaptions, "0");
   sourceBytes = auditBytes; sourceMtime++;
   await h.ReaderView.prototype.suppressDuplicatedFigureCaptions.call(captionView); assert(captionHidden); assert.equal(captionArticle.dataset.suppressedFigureCaptions, "1", "Only an exact standalone audited image caption is visually suppressed");
+  captionHidden = false;
+  captionParagraph.textContent = "如图1-1";
+  await h.ReaderView.prototype.suppressDuplicatedFigureCaptions.call(captionView);
+  assert(!captionHidden, "An ordinary reference stays visible without per-image opt-in");
+  captionView.book = h.validBook({ ...auditedBook, figureCaptionAudits: { [captionFilename]: { sha256: auditHash, figures: ["1-1"], printedPrefix: "如" } } });
+  await h.ReaderView.prototype.suppressDuplicatedFigureCaptions.call(captionView);
+  assert(captionHidden, "The verified crop already contains this exact printed prefix");
+  for (const text of ["图1-1", "如图1-1所示", "如图1-2", "例如图1-1"]) {
+    captionHidden = false;
+    captionParagraph.textContent = text;
+    await h.ReaderView.prototype.suppressDuplicatedFigureCaptions.call(captionView);
+    assert(!captionHidden, "Never hide prose, other numbers, or another caption format");
+  }
   const bookmark = { top: 2279, segmentId: "image-segment", offset: -21.6 };
   const positionState = { positions: { chapter: { ...bookmark } } };
   const positionView = { unit: { id: "chapter" }, bookPath: "example", plugin: { stateFor: () => positionState },
@@ -529,6 +549,8 @@ function mockEA() {
   protocols.get("xuexiguan-reader")({ unit: "01", segment: "01-s0012" }); assert.deepEqual(protocolArgs, ["01", "01-s0012", fixtureBookPath]);
   protocols.get("jiangou-reader")({ book: genericPath, unitId: "custom", segmentId: "paragraph" }); assert.deepEqual(protocolArgs, ["custom", "paragraph", genericPath]);
   protocols.get("jiangou-reader")({ vault: "different vault", book: fixtureBookPath }); assert.deepEqual(protocolArgs, ["custom", "paragraph", genericPath]);
+  protocols.get("jiangou-reader")({ book: genericPath, unitPath: "正文/第二章.md" });
+  assert.deepEqual(protocolArgs, ["正文/第二章.md", "", genericPath]);
   const runtimeText = fs.readFileSync(pluginPath, "utf8");
   assert(!/Northwestern|README_FIRST_|figure-page-\d{4}|AUDITED_FIGURE_CAPTIONS|BOOK_PATH/.test(runtimeText), "Public and deployed source contain no embedded private book path or audit table");
   assert.equal(commands.find(command => command.id === "open-book").name, "阅读当前书籍");

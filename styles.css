@@ -39,6 +39,55 @@
 .xgr-paragraph-navigation { display: flex; justify-content: flex-end; gap: 6px; padding: 0 24px 5px; flex: none; }
 .xgr-paragraph-navigation .xgr-button { font-size: 12px; }
 .xgr-view [hidden] { display: none !important; }
+.xgr-view .xgr-navigation, .xgr-view .xgr-tabs { flex-wrap: wrap; }
+.xgr-view .xgr-tools { min-width: 0; max-width: 100%; }
+.xgr-view .xgr-practicing :is(.xgr-tabs, .xgr-reading-action, .xgr-paragraph-navigation) { display: none !important; }
+.xgr-view .xgr-practice-toggle { color: var(--text-accent); border-color: var(--background-modifier-border); }
+.xgr-view .xgr-practice-scroll {
+  flex: 1; min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain;
+  padding: 22px 28px 60px; border-top: 1px solid var(--background-modifier-border);
+}
+.xgr-view .xgr-practice {
+  max-width: 38em; margin-inline: auto; overflow-wrap: anywhere; user-select: text;
+  font-size: var(--xgr-font-size); line-height: 1.7; color: var(--text-normal);
+}
+.xgr-view .xgr-practice :is(h2, h3) {
+  margin: 1.3em 0 .35em; font-family: inherit; line-height: 1.45; color: var(--text-normal);
+}
+.xgr-view .xgr-practice h2 { font-size: 1.2em; }
+.xgr-view .xgr-practice h3 { font-size: 1em; }
+.xgr-view .xgr-practice p { margin: .35em 0 .8em; }
+.xgr-view .xgr-practice :is(.xgr-practice-text, .xgr-practice-response) { white-space: pre-wrap; }
+.xgr-view .xgr-practice-response {
+  padding: .6em .8em; border-inline-start: 3px solid var(--interactive-accent);
+  background: var(--background-secondary); border-radius: 4px;
+}
+.xgr-view .xgr-practice-meta, .xgr-view .xgr-practice-warning { font-size: max(14px, .8em); color: var(--text-muted); }
+.xgr-view .xgr-practice-warning { color: var(--text-error); }
+.xgr-view .xgr-practice :is(.xgr-practice-warning, .xgr-practice-meta):empty { margin: 0; }
+.xgr-view .xgr-practice-field { display: block; margin: .9em 0 .3em; color: var(--text-normal); }
+.xgr-view textarea.xgr-practice-input {
+  display: block; width: 100%; min-width: 0; max-width: 100%; height: auto; min-height: 4em;
+  margin: .25em 0 0; padding: .45em .65em; resize: vertical; overflow-wrap: anywhere;
+  font: inherit; line-height: 1.55; color: var(--text-normal); background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border); border-radius: 6px; user-select: text;
+}
+.xgr-view .xgr-practice :is(textarea, h2, h3):focus-visible { outline: 2px solid var(--interactive-accent); outline-offset: 2px; }
+.xgr-view .xgr-practice-actions { display: flex; flex-wrap: wrap; gap: .45em; margin-top: 1em; }
+.xgr-view .xgr-practice-actions .xgr-button {
+  display: block; height: auto; min-height: 38px; min-width: 0; max-width: 100%;
+  font-size: max(15px, .85em); white-space: normal; overflow-wrap: anywhere;
+  border-color: var(--background-modifier-border); color: var(--text-normal);
+}
+.xgr-view .xgr-practice .xgr-button.xgr-practice-primary {
+  color: var(--text-on-accent); background: var(--interactive-accent); border-color: transparent;
+}
+.xgr-view .xgr-practice-footer { padding-top: .8em; border-top: 1px solid var(--background-modifier-border); }
+@container xgr-reader (max-width: 480px) {
+  .xgr-view .xgr-practice-scroll { padding: 14px 12px 40px; }
+  .xgr-view .xgr-practice-actions .xgr-button { flex: 1 1 100%; }
+  .xgr-view .xgr-practicing .xgr-identity { display: none; }
+}
 .xgr-view .xgr-chapter-select {
   flex: 1; min-width: 80px; max-width: 550px; border: 0; box-shadow: none;
   color: var(--text-normal); background: var(--background-secondary); font-size: 14px;

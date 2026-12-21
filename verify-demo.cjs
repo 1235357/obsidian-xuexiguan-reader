@@ -20,7 +20,7 @@ for (const unit of book.units) {
   assert(prepared.hasAnnotation && prepared.markdown.endsWith(split.annotation));
   assert(!live.outline.some(heading => heading.title === "解说与批注（编者）"));
   const guide = fs.readFileSync(path.join(demoRoot, unit.guidePath), "utf8"), section = h.readGuideSection(guide, unit.guideHeading);
-  assert(section.startsWith(`## ${unit.guideHeading}\n`));
+  assert.equal(section.split(/\r?\n/, 1)[0], `## ${unit.guideHeading}`);
   assert.equal((section.match(/^## /gm) || []).length, 1);
   const embeds = [...split.annotation.matchAll(/!\[\[([^\]|]+)(?:\|[^\]]*)?\]\]/g)];
   assert.equal(embeds.length, 1);
@@ -30,10 +30,12 @@ for (const unit of book.units) {
   concepts.push(...h.conceptsFromUnit(live));
   sourcePrefixHashes.push({ id: unit.id, sha256: require("crypto").createHash("sha256").update(split.source).digest("hex") });
   if (unit.id === "demo-01") {
+    assert(live.practice && live.practice.retry !== live.practice.ask);
+    assert.deepEqual(live.practice, manifest.units[0].practice);
     assert(live.segments.some(segment => segment.id === "demo-temperature"));
     const example = live.segments.find(segment => segment.id === "demo-blocks");
     assert(example); assert.equal(h.explicitDescriptionRelation(live, example).id, "demo-temperature");
-  }
+  } else assert.equal(live.practice, undefined, "The other demo chapter remains a legacy chapter");
 }
 assert.deepEqual(concepts.map(concept => concept.term), ["温度", "可比较的观测"]);
 const packageMetadata = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8"));

@@ -1,6 +1,6 @@
 {
   "name": "obsidian-xuexiguan-reader",
-  "version": "0.3.0",
+  "version": "1.0.0",
   "private": true,
   "description": "Local Markdown ebook reader for native Obsidian workspaces",
   "main": "main.js",
@@ -8,8 +8,8 @@
   "author": "Zhentong Ye",
   "engines": { "node": ">=18" },
   "scripts": {
-    "test": "node verify-reader.cjs && node verify-demo.cjs",
-    "check": "node --check main.js && node --check verify-reader.cjs && node --check verify-demo.cjs"
+    "test": "node verify-reader.cjs && node verify-demo.cjs && node verify-practice.cjs",
+    "check": "node --check main.js && node --check verify-reader.cjs && node --check verify-demo.cjs && node --check verify-practice.cjs"
   },
   "repository": {
     "type": "git",

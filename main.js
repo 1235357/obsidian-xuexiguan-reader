@@ -3,7 +3,8 @@
 const { Plugin, ItemView, Component, MarkdownRenderer, Modal, Notice, normalizePath, parseYaml } = require("obsidian");
 const VIEW_TYPE = "xuexiguan-reader-view";
 // Book paths and optional figure audits belong to each local book manifest.
-const TYPES = { d: "知识点", e: "例子", t: "类比／对比", c: "其他说明", h: "标题", v: "验证" };
+const TYPES = { d: "抽象描述", e: "例子", t: "类比／对比", c: "其他说明", h: "标题", v: "验证" };
+const POSITIONAL_ID = Symbol("positionalUnitId");
 const MATERIAL_TYPES = ["d", "e", "t", "c", "v"];
 const DEFAULTS = { unitId: "", fontSize: 19, sidebarOpen: false, tab: "正文", namesOnly: false, selectedTypes: [], multiSelect: false, segmentSelections: {}, focus: true, positions: {} };
 
@@ -345,9 +346,51 @@ function prepareMarkdown(unit) {
 }
 
 function safeBookPath(value) {
-  const path = normalizePath(String(value || "").replace(/\\/g, "/")).replace(/\/$/, "");
+  const raw = String(value || "").replace(/\\/g, "/");
+  if (/^(?:\/|[a-zA-Z]:)/.test(raw) || raw.split("/").some(part => part === ".." || part === ".")) throw new Error("请选择当前知识库内的书籍文件夹。");
+  const path = normalizePath(raw).replace(/\/$/, "");
   if (!path || /^(?:\/|[a-zA-Z]:)/.test(path) || path.split("/").some(part => part === ".." || part === ".")) throw new Error("请选择当前知识库内的书籍文件夹。");
   return path;
+}
+// Resolve against the index only. Never open an arbitrary path from a URI.
+function resolveUnit(book, reference) {
+  const exact = book.units.find(unit => unit.id === reference);
+  if (exact || !reference || typeof reference !== "string") return exact;
+  let path;
+  try { path = safeBookPath(reference); } catch (_) { return undefined; }
+  if (!path.endsWith(".md")) path += ".md";
+  const candidates = book.units.filter(unit => unit.path === path || unit.path === book.bookPath + "/" + path);
+  return candidates.length === 1 ? candidates[0] : undefined;
+}
+function practiceFields(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const { ask, check, retry, compare } = value;
+  if (![ask, check, retry, compare].every(item => typeof item === "string" && item.trim())) return undefined;
+  return Object.freeze({ ask, check, retry, compare });
+}
+function practiceKey(bookPath, unit) {
+  // A missing ID is synthesized from list position. Only the file path is
+  // stable across reordering in that case. Keep explicit IDs distinct too.
+  return JSON.stringify([bookPath, unit.path, unit[POSITIONAL_ID] ? null : unit.id, unit.practice]);
+}
+function practiceResponse(attempt) {
+  const lines = [];
+  if (attempt.unknown) lines.push("还不知道");
+  if (attempt.answer.trim()) lines.push("判断　" + attempt.answer);
+  if (attempt.reason.trim()) lines.push("理由　" + attempt.reason);
+  return lines.join("\n");
+}
+// Only include prompts and feedback already disclosed in this view.
+function practiceTranscript(session) {
+  const { title, unit, record } = session;
+  const { ask, check, retry, compare } = unit.practice;
+  const [first, second] = record.attempts;
+  const lines = [title + " · " + unit.title + " · 编者练习", "第一题\n" + ask];
+  if (first) lines.push("我的首答\n" + practiceResponse(first), "编者提示\n" + check, "换个情境\n" + retry);
+  if (second) lines.push("我的再答\n" + practiceResponse(second), "编者对照\n" + compare);
+  const draft = practiceResponse(record.draft);
+  if (draft) lines.push("草稿（未锁定）\n" + draft);
+  return lines.join("\n\n");
 }
 function normalizeReadState(value) {
   const state = { ...DEFAULTS, ...(value || {}) };
@@ -383,7 +426,10 @@ function validBook(data, suppliedBookPath = "") {
     const id = String(unit.id || `unit-${index + 1}`);
     if (seen.has(id)) throw new Error("阅读单元编号重复。");
     seen.add(id);
-    const { markdown: cachedMarkdown, ...metadata } = unit;
+    const { markdown: cachedMarkdown, practice, ...metadata } = unit;
+    if (!unit.id) metadata[POSITIONAL_ID] = true;
+    const exercise = practiceFields(practice);
+    if (exercise) metadata.practice = exercise;
     let guidePath = "";
     if (unit.guidePath) { guidePath = safeBookPath(unit.guidePath); if (!guidePath.startsWith(`${bookPath}/`) || !guidePath.endsWith(".md") || guidePath.endsWith(".excalidraw.md")) throw new Error("解说笔记路径应位于这本书的文件夹内。"); }
     const guideHeading = String(unit.guideHeading || "").trim();
@@ -421,6 +467,7 @@ function validBook(data, suppliedBookPath = "") {
     for (const [filename, audit] of Object.entries(data.figureCaptionAudits)) {
       if (!/^[^/\\]+\.(?:png|jpe?g|webp|gif|svg)$/i.test(filename) || filename === "." || !audit || !/^[a-f0-9]{64}$/i.test(audit.sha256 || "") || !Array.isArray(audit.figures) || !audit.figures.length || audit.figures.some(figure => typeof figure !== "string" || !/^\d+-\d+$/.test(figure))) throw new Error(`图注审核记录无效：${filename}`);
       figureCaptionAudits[filename] = { sha256: audit.sha256.toLowerCase(), figures: [...new Set(audit.figures)] };
+      if (audit.printedPrefix === "如") figureCaptionAudits[filename].printedPrefix = "如";
     }
   }
   return { ...data, bookPath, overviewPath, overviewLayout, printPageOffset, figureCaptionAudits, title: String(data.title || bookPath.split("/").pop()), author: String(data.author || ""), units, concepts: Array.isArray(data.concepts) ? data.concepts : [] };
@@ -533,6 +580,9 @@ class ReaderView extends ItemView {
     this.readState = { ...state, selectedTypes: [...state.selectedTypes] };
     this.sectionMap = new Map(); this.scrollTimer = null; this.restoreTimer = null; this.rendering = false;
     this.refreshGeneration = 0; this.chapterLoadFailed = false;
+    this.navigationGeneration = 0; this.switchingBook = false;
+    // Neither the exercise nor the learner's text belongs to the persisted readState.
+    this.practiceRecords = new Map(); this.practiceSession = null;
     this.guideOpen = false; this.guideGeneration = 0;
     this.pendingSegmentId = ""; this.pendingUnit = null;
     this.interfaceComponent = null;
@@ -542,35 +592,64 @@ class ReaderView extends ItemView {
   getIcon() { return "book-open"; }
   getState() { return { bookPath: this.bookPath, unitId: this.unit ? this.unit.id : this.readState.unitId }; }
   async setState(state, result) {
+    if (this.closed) return;
+    let restartOpening = false;
     if (state && state.bookPath && state.bookPath !== this.bookPath) {
-      if (this.book) await this.switchBook(state.bookPath);
-      else { this.bookPath = safeBookPath(state.bookPath); const saved = this.plugin.stateFor(this.bookPath); this.readState = { ...saved, selectedTypes: [...saved.selectedTypes] }; }
+      if (this.book) {
+        await this.switchBook(state.bookPath, state.unitId);
+        if (this.closed || this.bookPath !== state.bookPath) return;
+        return super.setState(state, result);
+      }
+      this.bookPath = safeBookPath(state.bookPath);
+      const saved = this.plugin.stateFor(this.bookPath);
+      this.readState = { ...saved, selectedTypes: [...saved.selectedTypes] };
+      // An initial read already in flight belongs to the previous book.
+      restartOpening = !!this.shell;
+      if (restartOpening) ++this.navigationGeneration;
     }
-    if (state && state.unitId) this.readState.unitId = state.unitId;
+    const navigation = this.navigationGeneration;
+    if (!this.book && state?.unitId) this.readState.unitId = state.unitId;
     await super.setState(state, result);
+    if (this.closed || navigation !== this.navigationGeneration) return;
+    if (restartOpening) return this.onOpen();
     if (this.book && state && state.unitId && (!this.unit || this.unit.id !== state.unitId)) await this.openUnit(state.unitId);
   }
   async onOpen() {
     this.closed = false;
+    const navigation = ++this.navigationGeneration;
     this.contentEl.classList.add("xgr-view"); this.contentEl.replaceChildren();
     this.shell = node(this.contentEl, "div", "xgr-shell");
     const loading = node(this.shell, "p", "xgr-load-message", "正在打开书籍…");
     try {
-      this.book = await this.plugin.readBook(this.bookPath);
-      if (this.closed) return;
+      const book = await this.plugin.readBook(this.bookPath);
+      if (this.closed || navigation !== this.navigationGeneration) return;
+      this.book = book;
       loading.remove(); this.buildInterface();
       await this.openUnit(this.readState.unitId || this.book.units[0].id, true);
     } catch (error) {
+      if (this.closed || navigation !== this.navigationGeneration) return;
       loading.textContent = error.message || "无法打开本地书籍。";
-      button(this.shell, "重试", "重新读取本地书籍", () => this.onOpen());
+      button(this.shell, "重试", "重新读取本地书籍", () => { if (!this.closed && navigation === this.navigationGeneration) this.onOpen(); });
       button(this.shell, "打开书架", "选择另一本书或从文件夹加入书籍", () => this.plugin.openShelf());
     }
   }
   async switchBook(bookPath, unitId = "", segmentId = "") {
+    if (this.closed) return;
     const path = safeBookPath(bookPath);
+    const navigation = ++this.navigationGeneration, request = this.plugin.readerRequest;
+    this.switchingBook = false;
     if (path === this.bookPath && this.book) { if (unitId) await this.openUnit(unitId, true, segmentId); return; }
-    const nextBook = await this.plugin.readBook(path);
-    this.capturePosition(); this.persist(); ++this.renderGeneration; ++this.refreshGeneration;
+    this.leavePractice();
+    this.switchingBook = true;
+    let nextBook;
+    try { nextBook = await this.plugin.readBook(path); }
+    catch (error) {
+      if (this.closed || navigation !== this.navigationGeneration || request !== this.plugin.readerRequest) return;
+      throw error;
+    } finally { if (navigation === this.navigationGeneration) this.switchingBook = false; }
+    if (this.closed || navigation !== this.navigationGeneration || request !== this.plugin.readerRequest) return;
+    this.capturePosition(); if (this.bookPath) this.persist();
+    ++this.renderGeneration; ++this.refreshGeneration;
     clearTimeout(this.scrollTimer); clearTimeout(this.restoreTimer); this.restoring = false; this.rendering = false; this.pendingRestorePosition = null; this.pendingSegmentId = "";
     if (this.renderComponent) { this.removeChild(this.renderComponent); this.renderComponent = null; }
     this.closeGuide();
@@ -579,7 +658,7 @@ class ReaderView extends ItemView {
     this.plugin.libraryData.activeBook = path;
     this.shell.replaceChildren(); this.buildInterface();
     await this.openUnit(unitId || this.readState.unitId || nextBook.units[0].id, true, segmentId);
-    this.plugin.queueSave();
+    if (!this.closed && this.book === nextBook) this.plugin.queueSave();
   }
   buildInterface() {
     clearTimeout(this.scrollTimer); this.scrollTimer = null;
@@ -597,18 +676,20 @@ class ReaderView extends ItemView {
     this.homeButton = button(tools, "首页", "返回本书的原生 Markdown 阅读入口", () => this.openHome());
     this.homeButton.hidden = !this.app.vault.getAbstractFileByPath(`${this.bookPath}/00 开始阅读.md`);
     this.sidebarButton = button(tools, "侧栏", "展开或收起读书侧栏", () => { this.readState.sidebarOpen = !this.readState.sidebarOpen; if (this.readState.sidebarOpen && this.readState.tab === "正文") this.readState.tab = "目录"; this.applyAppearance(); this.renderSidebar(); this.persist(); });
-    const navigation = node(this.shell, "nav", "xgr-navigation");
+    const navigation = this.navigation = node(this.shell, "nav", "xgr-navigation");
     this.previousButton = button(navigation, "‹ 上一章", "上一章", () => this.moveChapter(-1));
     this.chapterSelect = node(navigation, "select", "xgr-chapter-select");
     this.chapterSelect.setAttribute("aria-label", "选择章节");
     this.book.units.forEach(unit => { const option = node(this.chapterSelect, "option", "", unit.title); option.value = unit.id; });
-    this.chapterSelect.addEventListener("change", () => this.openUnit(this.chapterSelect.value));
+    const select = this.chapterSelect;
+    this.interfaceComponent.registerDomEvent(select, "change", () => this.openUnit(select.value));
     this.nextButton = button(navigation, "下一章 ›", "下一章", () => this.moveChapter(1));
     this.sourceButton = button(navigation, "原页", "打开当前位置的原扫描页", () => this.openOriginalPage());
-    button(navigation, "笔记", "在原生笔记中打开本章", () => this.openSourceNote());
-    button(navigation, "图谱", "打开可编辑的 Excalidraw 全书目录", () => this.openOverview());
+    button(navigation, "笔记", "在原生笔记中打开本章", () => this.openSourceNote(), "xgr-reading-action");
+    button(navigation, "图谱", "打开可编辑的 Excalidraw 全书目录", () => this.openOverview(), "xgr-reading-action");
     this.guideButton = button(navigation, "解说", "打开或关闭本章的并行解说笔记", () => this.toggleGuide());
     this.guideButton.hidden = true;
+    for (const control of [this.guideButton, this.sourceButton, this.sidebarButton]) control.classList.add("xgr-reading-action");
     const paragraphNavigation = node(this.shell, "nav", "xgr-paragraph-navigation");
     this.previousParagraphButton = button(paragraphNavigation, "↑ 上一段", "跳到上一段材料", () => this.moveParagraph(-1));
     this.nextParagraphButton = button(paragraphNavigation, "下一段 ↓", "跳到下一段材料", () => this.moveParagraph(1));
@@ -620,10 +701,15 @@ class ReaderView extends ItemView {
     this.scrollEl = node(this.frame, "main", "xgr-scroll"); this.scrollEl.setAttribute("aria-label", "书籍正文"); this.scrollEl.tabIndex = 0;
     this.guidePanel = node(this.frame, "aside", "xgr-guide-panel"); this.guidePanel.hidden = true;
     this.interfaceComponent.registerDomEvent(this.shell, "keydown", event => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      if (this.practiceSession) {
+        if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); this.leavePractice(); }
+        return;
+      }
       if (event.key === "Escape" && (this.readState.selectedTypes.length || this.selectedSegmentIds().length)) { this.clearSpotlight(); event.preventDefault(); event.stopPropagation(); }
     });
     this.interfaceComponent.registerDomEvent(this.scrollEl, "scroll", () => {
-      if (this.restoring || this.rendering) return;
+      if (this.practiceSession || this.restoring || this.rendering) return;
       clearTimeout(this.scrollTimer);
       this.scrollTimer = setTimeout(() => { this.capturePosition(); this.persist(); this.highlightCurrentSegment(); }, 250);
     }, { passive: true });
@@ -633,15 +719,28 @@ class ReaderView extends ItemView {
     }, true);
     this.applyAppearance();
   }
-  async openUnit(unitId, restore = true, segmentId = "") {
+  async openUnit(unitId, restore = true, segmentId = "", refresh = false) {
     if (!this.book || this.closed) return;
-    const metadata = this.book.units.find(unit => unit.id === unitId) || this.book.units[0];
-    if (this.unit) this.capturePosition();
+    const target = resolveUnit(this.book, unitId);
+    if (!target && unitId && this.unit && !refresh) { new Notice("索引中没有唯一匹配的章节。"); return; }
+    const metadata = target || this.book.units[0];
+    ++this.navigationGeneration; this.switchingBook = false;
+    const previous = this.practiceSession;
+    const keepPractice = refresh && previous && previous.key === practiceKey(this.bookPath, metadata);
+    if (previous && !keepPractice) this.leavePractice(false);
+    else if (this.unit) this.capturePosition();
+    if (!keepPractice) { this.practiceButton?.remove(); this.practiceButton = null; }
     const generation = ++this.renderGeneration;
     const bookPath = this.bookPath;
     const saved = this.plugin.stateFor(bookPath).positions[metadata.id] ? { ...this.plugin.stateFor(bookPath).positions[metadata.id] } : null;
     clearTimeout(this.scrollTimer); this.rendering = true; this.chapterLoadFailed = false;
     this.pendingUnit = metadata; this.unit = metadata; this.readState.unitId = metadata.id;
+    // Refresh the hidden article in place. Never detach the active textarea:
+    // replacing it would interrupt composition and discard the selection.
+    if (keepPractice) {
+      previous.unit = metadata; previous.title = this.book.title;
+      previous.heading.textContent = "编者练习 · " + metadata.title;
+    }
     this.sourceButton.hidden = !this.originalPagePath(metadata.pdfStart);
     this.guideButton.hidden = !metadata.guidePath || !this.app.vault.getAbstractFileByPath(metadata.guidePath);
     this.restoring = false; this.restorePosition = null; this.pendingRestorePosition = null; this.pendingSegmentId = ""; clearTimeout(this.restoreTimer);
@@ -674,6 +773,7 @@ class ReaderView extends ItemView {
       this.book.concepts = this.book.concepts.filter(concept => concept.unitId !== nextUnit.id).concat(conceptsFromUnit(nextUnit, this.book.sourceConcepts));
       this.book.concepts.sort((a, b) => this.book.units.findIndex(unit => unit.id === a.unitId) - this.book.units.findIndex(unit => unit.id === b.unitId));
       this.unit = nextUnit;
+      if (keepPractice) previous.unit = nextUnit;
       const prepared = prepareMarkdown(nextUnit);
       const markdown = rewriteImageEmbeds(prepared.markdown, this.app, nextUnit.path, bookPath);
       stage = "render";
@@ -692,7 +792,7 @@ class ReaderView extends ItemView {
       article.replaceChildren();
       node(article, "p", "", stage === "read" ? "无法读取本章 Markdown 书稿。" : "本章暂时无法渲染。").setAttribute("role", "alert");
       if (error.message) node(article, "p", "xgr-load-message", error.message);
-      button(article, "重试", "重新载入本章", () => this.openUnit(metadata.id, restore, segmentId));
+      button(article, "重试", "重新载入本章", () => { if (isCurrent()) this.openUnit(metadata.id, restore, segmentId); });
       button(article, "打开原文", "在原生笔记中打开本章", () => this.app.workspace.openLinkText(metadata.path, metadata.path, "tab"));
       this.chapterLoadFailed = true;
       reveal();
@@ -703,7 +803,17 @@ class ReaderView extends ItemView {
       }
       return;
     }
+    if (this.unit.practice && !this.practiceButton) {
+      const action = this.practiceButton = button(this.navigation, "试一题", "试一题", () => {
+        if (this.closed || action !== this.practiceButton) return;
+        if (this.practiceSession) this.leavePractice();
+        else this.enterPractice();
+      }, "xgr-practice-toggle");
+      action.setAttribute("aria-pressed", "false");
+    }
+    if (keepPractice && previous === this.practiceSession) { this.persist(); return; }
     if (segmentId) this.goToSegment(segmentId);
+    else if (keepPractice) this.restoreReadingPosition(previous.position);
     else if (restore && saved) this.restoreReadingPosition(saved);
     else this.scrollEl.scrollTop = 0;
     this.persist();
@@ -711,20 +821,22 @@ class ReaderView extends ItemView {
     else if (this.guideButton.hidden) this.closeGuide();
   }
   async refreshSources(showNotice = false) {
-    if (!this.book || this.closed) return;
+    if (!this.book || this.closed || this.switchingBook) return;
     const generation = ++this.refreshGeneration;
+    const navigation = this.navigationGeneration;
     this.capturePosition();
     const unitId = this.unit ? this.unit.id : this.readState.unitId;
     if (this.refreshButton) this.refreshButton.disabled = true;
     try {
       const book = await this.plugin.readBook(this.bookPath);
-      if (this.closed || generation !== this.refreshGeneration) return;
+      if (this.closed || generation !== this.refreshGeneration || navigation !== this.navigationGeneration) return;
       this.book = book;
       this.chapterSelect.replaceChildren();
       book.units.forEach(unit => { const option = node(this.chapterSelect, "option", "", unit.title); option.value = unit.id; });
-      await this.openUnit(this.unit ? this.unit.id : unitId, true);
-      if (showNotice) new Notice("已读取最新保存的 Markdown 书稿。");
-    } catch (error) { if (!this.closed) new Notice(error.message || "无法刷新本地书稿。"); }
+      const samePath = book.units.filter(unit => unit.path === this.unit?.path);
+      await this.openUnit(samePath.length === 1 ? samePath[0].id : unitId, true, "", true);
+      if (showNotice && !this.closed && generation === this.refreshGeneration && this.book === book) new Notice("已读取最新保存的 Markdown 书稿。");
+    } catch (error) { if (!this.closed && generation === this.refreshGeneration && navigation === this.navigationGeneration) new Notice(error.message || "无法刷新本地书稿。"); }
     finally { if (this.refreshButton && generation === this.refreshGeneration) this.refreshButton.disabled = false; }
   }
   async suppressDuplicatedFigureCaptions(article = this.article, bookPath = this.bookPath, book = this.book) {
@@ -741,7 +853,12 @@ class ReaderView extends ItemView {
       if (!nextBlock) continue;
       const paragraph = nextBlock.matches("p") ? nextBlock : nextBlock.querySelector("p");
       if (!paragraph || nextBlock.textContent.trim() !== paragraph.textContent.trim() || paragraph.querySelector("a, img, code, .math, .math-inline")) continue;
-      const figure = standaloneFigureCaption(paragraph.textContent);
+      // A few printed captions start with an extra character. Preserve ordinary
+      // references, including standalone ones, unless the book opts in per crop.
+      const caption = paragraph.textContent.trim();
+      const prefix = audited.audit.printedPrefix === "如" ? "如" : "";
+      if (prefix && !caption.startsWith(prefix)) continue;
+      const figure = standaloneFigureCaption(caption.slice(prefix.length));
       if (!figure || !audited.audit.figures.includes(figure)) continue;
       if (!await this.plugin.matchesAuditedCaptionCrop(bookPath, audited.filename, audited.audit.sha256)) continue;
       paragraph.classList.add("xgr-duplicate-caption");
@@ -771,10 +888,10 @@ class ReaderView extends ItemView {
         else this.goToSegment(segment.id);
       }, "xgr-paragraph-title");
       const related = explicitDescriptionRelation(this.unit, segment);
-      if (related) button(label, `→ ${related.title}`, `返回对应知识点：${related.title}`, () => this.goToSegment(related.id), "xgr-relation-link");
+      if (related) button(label, `→ ${related.title}`, `返回对应的抽象描述：${related.title}`, () => this.goToSegment(related.id), "xgr-relation-link");
       if (segment.type === "d") {
         const family = relationFamily(this.unit, segment);
-        if (family.length > 1) button(label, `关联${family.length - 1}例`, "聚光这个知识点及明确关联的例子", () => this.selectFamily(segment), "xgr-relation-link");
+        if (family.length > 1) button(label, `关联${family.length - 1}例`, "聚光这条抽象描述及明确关联的例子", () => this.selectFamily(segment), "xgr-relation-link");
       }
       const pageLabel = segment.page ? "原页" : "本章原页";
       const source = button(label, pageLabel, `查看“${segment.title}”${segment.page ? "的原页" : "所在章的首页"}`, () => this.openOriginalPage(segment.page || this.unit.pdfStart), "xgr-paragraph-source");
@@ -921,7 +1038,144 @@ class ReaderView extends ItemView {
     if (this.unit) this.readState.segmentSelections = { ...this.readState.segmentSelections, [this.unit.id]: [] };
     this.applyAppearance(); this.renderSidebar(); this.persist();
   }
+  enterPractice() {
+    if (this.closed || this.switchingBook || this.rendering || this.chapterLoadFailed ||
+        !this.unit?.practice || !this.practiceButton || this.practiceSession) return;
+    const key = practiceKey(this.bookPath, this.unit);
+    const record = this.practiceRecords.get(key) || { attempts: [], draft: { answer: "", reason: "" } };
+    this.practiceRecords.set(key, record);
+    // The reader may have scrolled again during the image-restoration window.
+    if (hasReadingLayout(this.scrollEl)) this.restoring = false;
+    this.capturePosition();
+    const saved = this.plugin.stateFor(this.bookPath).positions[this.unit.id];
+    const position = { ...saved, top: saved?.top ?? this.scrollEl.scrollTop };
+    const guideOpen = this.guideOpen;
+    clearTimeout(this.scrollTimer); clearTimeout(this.restoreTimer);
+    this.restoring = false; this.restorePosition = null;
+    this.closeGuide();
+    // Keep the article and sidebar mounted. The practice area scrolls
+    // independently and has no bookmark hook.
+    this.frame.hidden = true; this.shell.classList.add("xgr-practicing");
+    this.practiceButton.textContent = "返回正文";
+    this.practiceButton.title = "返回正文（Esc）";
+    this.practiceButton.setAttribute("aria-label", this.practiceButton.title);
+    this.practiceButton.setAttribute("aria-pressed", "true");
+    const panel = node(this.shell, "main", "xgr-practice-scroll");
+    panel.setAttribute("aria-label", "编者练习"); panel.tabIndex = 0;
+    this.practiceSession = { panel, key, record, guideOpen, position, unit: this.unit, title: this.book.title };
+    this.renderPractice();
+  }
+  leavePractice(restore = true) {
+    const session = this.practiceSession;
+    if (!session) return;
+    this.practiceSession = null;
+    session.panel.replaceChildren(); session.panel.remove();
+    this.shell.classList.remove("xgr-practicing"); this.frame.hidden = false;
+    this.practiceButton.textContent = this.practiceButton.title = "试一题";
+    this.practiceButton.setAttribute("aria-label", "试一题");
+    this.practiceButton.setAttribute("aria-pressed", "false");
+    if (!restore || this.closed || session.unit !== this.unit) return;
+    if (session.guideOpen && !this.guideButton.hidden) void this.toggleGuide();
+    if (this.pendingSegmentId) this.resumeReading();
+    else this.restoreReadingPosition(session.position);
+    this.practiceButton.focus({ preventScroll: true });
+  }
+  renderPractice(focus = true) {
+    const session = this.practiceSession;
+    const { panel, record, unit } = session;
+    const { ask, check, retry, compare } = unit.practice;
+    const [first, second] = record.attempts;
+    panel.replaceChildren();
+    const card = session.card = node(panel, "article", "xgr-practice");
+    // Identity also changes on every reveal. Even a queued event from a
+    // detached input in the same chapter cannot overwrite a locked response.
+    const current = () => !this.closed && session === this.practiceSession && session.card === card && session.unit === this.unit;
+    session.heading = node(card, "p", "xgr-practice-meta", "编者练习 · " + unit.title);
+    node(card, "p", "xgr-practice-meta", "草稿和作答只在这个阅读标签页中保留，关页即清除。要留存，请复制记录。");
+    let target = node(card, "h2", "", "先做判断");
+    node(card, "p", "xgr-practice-text", ask);
+    if (first) {
+      node(card, "h3", "", "我的首答 · 已锁定");
+      node(card, "p", "xgr-practice-response", practiceResponse(first));
+      target = node(card, "h3", "", "编者提示");
+      node(card, "p", "xgr-practice-text", check);
+      node(card, "h2", "", "换个情境，再试一次");
+      node(card, "p", "xgr-practice-text", retry);
+    }
+    if (second) {
+      node(card, "h3", "", "我的再答 · 已锁定");
+      node(card, "p", "xgr-practice-response", practiceResponse(second));
+      target = node(card, "h3", "", "编者对照");
+      node(card, "p", "xgr-practice-text", compare);
+      node(card, "p", "xgr-practice-meta", "回看两次判断。哪条条件让你坚持或改变了原来的理由？");
+    } else {
+      const field = (name, label, rows) => {
+        const group = node(card, "label", "xgr-practice-field");
+        node(group, "span", "", label);
+        const area = node(group, "textarea", "xgr-practice-input");
+        area.setAttribute("aria-label", label); area.setAttribute("autocomplete", "off");
+        area.rows = rows; area.value = record.draft[name];
+        area.addEventListener("input", () => {
+          if (!current()) return;
+          record.draft[name] = area.value;
+          warning.textContent = ""; status.textContent = "";
+        });
+        return area;
+      };
+      const answer = field("answer", "你的判断", 2);
+      const reason = field("reason", "你的理由", 3);
+      node(card, "p", "xgr-practice-meta", "锁定后不能改写。按 Ctrl 或 ⌘ 加 Enter 也能锁定。");
+      const warning = node(card, "p", "xgr-practice-warning"); warning.setAttribute("role", "alert");
+      const commit = unknown => {
+        if (!current()) return;
+        const missing = !answer.value.trim() ? answer : !reason.value.trim() ? reason : null;
+        if (!unknown && missing) {
+          warning.textContent = missing === answer ? "请写下你的判断，或选择“还不知道”。" : "请写下理由，或选择“还不知道”。";
+          missing.focus(); return;
+        }
+        record.attempts.push(Object.freeze({ answer: answer.value, reason: reason.value, unknown }));
+        record.draft = { answer: "", reason: "" };
+        this.renderPractice();
+      };
+      const actions = node(card, "div", "xgr-practice-actions");
+      const feedback = first ? "查看对照" : "查看提示";
+      button(actions, (first ? "锁定再答，" : "锁定首答，") + feedback, "", () => commit(false), "xgr-practice-primary");
+      button(actions, "还不知道，" + feedback, "", () => commit(true));
+      for (const input of [answer, reason]) input.addEventListener("keydown", event => {
+        if (!current() || event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229) return;
+        if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+          event.preventDefault(); event.stopPropagation(); commit(false);
+        }
+      });
+    }
+    const tools = node(card, "div", "xgr-practice-actions xgr-practice-footer");
+    const status = node(card, "p", "xgr-practice-meta"); status.setAttribute("role", "status");
+    const copy = button(tools, "复制记录", "", async () => {
+      if (!current() || copy.disabled) return;
+      const text = practiceTranscript(session);
+      copy.disabled = true;
+      try {
+        await panel.ownerDocument.defaultView.navigator.clipboard.writeText(text);
+        if (current() && text === practiceTranscript(session)) status.textContent = "已复制当前记录。";
+      } catch (_) {
+        if (!current() || text !== practiceTranscript(session)) return;
+        status.textContent = "无法直接复制。请复制下框中已选中的记录。";
+        const output = node(card, "textarea", "xgr-practice-input");
+        output.setAttribute("aria-label", "可手动复制的练习记录");
+        output.readOnly = true; output.rows = 6; output.value = text;
+        output.focus(); output.select();
+        output.addEventListener("blur", () => { output.remove(); status.textContent = ""; });
+      } finally { if (current()) copy.disabled = false; }
+    });
+    button(tools, second ? "返回正文" : "先跳过，返回正文", "", () => { if (current()) this.leavePractice(); });
+    target.tabIndex = -1;
+    if (focus) {
+      target.focus({ preventScroll: true });
+      panel.scrollTop = first ? Math.max(0, panel.scrollTop + target.getBoundingClientRect().top - panel.getBoundingClientRect().top - 18) : 0;
+    }
+  }
   async toggleGuide() {
+    if (this.closed || this.practiceSession) return;
     if (this.guideOpen) { this.closeGuide(); return; }
     if (!this.unit?.guidePath || this.guideButton.hidden) return;
     this.guideOpen = true;
@@ -949,6 +1203,7 @@ class ReaderView extends ItemView {
     if (this.guideButton) this.guideButton.setAttribute("aria-pressed", "false");
   }
   async renderGuide() {
+    if (this.practiceSession) return;
     if (this.pendingUnit && this.guideOpen && !this.closed) { this.showGuideLoading(this.pendingUnit); return; }
     const unit = this.unit, bookPath = this.bookPath;
     const path = unit?.guidePath, file = path && this.app.vault.getAbstractFileByPath(path);
@@ -993,11 +1248,12 @@ class ReaderView extends ItemView {
     const position = this.unit && this.plugin.stateFor(this.bookPath).positions[this.unit.id] ? { ...this.plugin.stateFor(this.bookPath).positions[this.unit.id] } : null;
     this.readState.fontSize = Math.max(15, Math.min(30, this.readState.fontSize + delta));
     this.applyAppearance();
-    if (position && !this.rendering) this.restoreReadingPosition(position);
+    if (position && !this.rendering && !this.practiceSession) this.restoreReadingPosition(position);
     this.persist();
   }
   moveChapter(delta) { const index = this.book.units.indexOf(this.unit) + delta; if (index >= 0 && index < this.book.units.length) this.openUnit(this.book.units[index].id); }
   moveParagraph(delta) {
+    if (this.practiceSession) return;
     const materials = this.currentSegments.filter(segment => segment.type !== "h" && this.sectionMap.has(segment.id));
     if (!materials.length) return;
     const nearest = this.nearestSegment();
@@ -1006,6 +1262,7 @@ class ReaderView extends ItemView {
     this.goToSegment(materials[index].id);
   }
   goToSegment(id) {
+    if (this.practiceSession) this.leavePractice();
     const section = this.sectionMap.get(id);
     if (!section) { this.scrollEl.scrollTop = 0; return; }
     clearTimeout(this.restoreTimer); this.restoring = false; this.restorePosition = null; this.pendingRestorePosition = null;
@@ -1016,6 +1273,7 @@ class ReaderView extends ItemView {
     this.capturePosition(); this.persist(); this.highlightCurrentSegment();
   }
   goToHeading(title, anchor) {
+    if (this.practiceSession) this.leavePractice();
     const heading = Array.from(this.article.querySelectorAll("h1,h2,h3,h4,h5,h6")).find(item => keyText(item.textContent) === keyText(title) || (anchor && item.id === anchor));
     if (heading) this.scrollEl.scrollTop = Math.max(0, this.scrollEl.scrollTop + heading.getBoundingClientRect().top - this.scrollEl.getBoundingClientRect().top - 22);
   }
@@ -1024,6 +1282,7 @@ class ReaderView extends ItemView {
     return closestVisibleSegment(this.sectionMap, this.scrollEl.getBoundingClientRect().top + 42);
   }
   capturePosition() {
+    if (this.practiceSession || this.closed) return;
     if (!this.unit || !hasReadingLayout(this.scrollEl) || this.restoring || this.rendering || this.chapterLoadFailed || this.pendingRestorePosition || this.pendingSegmentId) return;
     const nearest = this.nearestSegment();
     this.plugin.stateFor(this.bookPath).positions[this.unit.id] = { top: this.scrollEl.scrollTop, segmentId: nearest ? nearest.id : "", offset: nearest ? this.scrollEl.getBoundingClientRect().top - nearest.element.getBoundingClientRect().top : 0 };
@@ -1042,7 +1301,7 @@ class ReaderView extends ItemView {
     this.restoreTimer = setTimeout(() => { this.restoring = false; this.restorePosition = null; this.capturePosition(); this.persist(); this.highlightCurrentSegment(); }, 700);
   }
   resumeReading() {
-    if (this.closed || !hasReadingLayout(this.scrollEl)) return;
+    if (this.practiceSession || this.closed || !hasReadingLayout(this.scrollEl)) return;
     this.applyAppearance();
     if (this.pendingSegmentId && !this.rendering) { this.goToSegment(this.pendingSegmentId); return; }
     const saved = this.pendingRestorePosition || (this.unit && this.plugin.stateFor(this.bookPath).positions[this.unit.id]);
@@ -1131,7 +1390,9 @@ class ReaderView extends ItemView {
     this.plugin.queueSave();
   }
   async onClose() {
-    this.capturePosition(); this.persist(); this.closed = true; ++this.renderGeneration; ++this.refreshGeneration;
+    this.capturePosition(); if (this.bookPath) this.persist();
+    this.closed = true; ++this.navigationGeneration; ++this.renderGeneration; ++this.refreshGeneration;
+    this.leavePractice(false); this.practiceRecords.clear();
     this.pendingSegmentId = ""; this.pendingUnit = null; this.rendering = false;
     clearTimeout(this.scrollTimer); clearTimeout(this.restoreTimer);
     if (this.interfaceComponent) { this.removeChild(this.interfaceComponent); this.interfaceComponent = null; }
@@ -1221,7 +1482,7 @@ class XuexiguanReader extends Plugin {
     this.addCommand({ id: "reload-book", name: "刷新当前书籍", callback: async () => { await Promise.all(this.app.workspace.getLeavesOfType(VIEW_TYPE).map(leaf => leaf.view.refreshSources(true))); } });
     const handleProtocol = params => {
       if (params.vault && params.vault !== this.app.vault.getName()) return;
-      this.openReader(params.unit || params.unitId || "", params.segment || params.segmentId || "", params.book || this.libraryData.activeBook);
+      this.openReader(params.unit || params.unitId || params.unitPath || "", params.segment || params.segmentId || "", params.book || this.libraryData.activeBook);
     };
     this.registerObsidianProtocolHandler("xuexiguan-reader", params => handleProtocol(params));
     this.registerObsidianProtocolHandler("jiangou-reader", params => handleProtocol(params));
@@ -1230,7 +1491,8 @@ class XuexiguanReader extends Plugin {
     this.registerEvent(this.app.vault.on("delete", file => this.sourceModified(file)));
     this.registerEvent(this.app.vault.on("create", file => this.sourceModified(file)));
     this.registerEvent(this.app.workspace.on("active-leaf-change", leaf => {
-      if (leaf && leaf.view instanceof ReaderView) setTimeout(() => leaf.view.resumeReading(), 0);
+      const view = leaf?.view;
+      if (view instanceof ReaderView) setTimeout(() => { if (view === leaf.view) view.resumeReading(); }, 0);
     }));
   }
   stateFor(bookPath) {
@@ -1308,7 +1570,7 @@ class XuexiguanReader extends Plugin {
     if (!affected.length) return;
     affected.forEach(leaf => this.pendingSourceViews.add(leaf));
     clearTimeout(this.sourceTimer);
-    this.sourceTimer = setTimeout(() => { const pending = [...this.pendingSourceViews]; this.pendingSourceViews.clear(); pending.forEach(leaf => { if (!leaf.view.closed) leaf.view.refreshSources(); }); }, 350);
+    this.sourceTimer = setTimeout(() => { const pending = [...this.pendingSourceViews]; this.pendingSourceViews.clear(); pending.forEach(leaf => { if (leaf.view instanceof ReaderView && !leaf.view.closed) leaf.view.refreshSources(); }); }, 350);
   }
   async readUnit(metadata) {
     const file = this.app.vault.getAbstractFileByPath(normalizePath(metadata.path));
@@ -1341,17 +1603,24 @@ class XuexiguanReader extends Plugin {
     return { ...book, units, sourceConcepts, concepts: units.flatMap(unit => conceptsFromUnit(unit, sourceConcepts)) };
   }
   async openReader(unitId = "", segmentId = "", bookPath = this.libraryData.activeBook) {
+    const request = this.readerRequest = {};
     const requested = bookPath || this.libraryData.activeBook || (await this.discoverBooks())[0]?.bookPath;
+    if (this.readerRequest !== request) return;
     if (!requested) { this.openShelf(); return; }
     const path = safeBookPath(requested);
     if (!this.app.vault.getAbstractFileByPath(`${path}/Assets/Reader/book.json`)) { this.openShelf(); return; }
     this.libraryData.activeBook = path; this.queueSave();
     let leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0];
     if (!leaf) { leaf = this.app.workspace.getLeaf("tab"); await leaf.setViewState({ type: VIEW_TYPE, active: true, state: { bookPath: path, unitId: unitId || this.stateFor(path).unitId } }); }
+    if (this.readerRequest !== request) return;
+    const initial = leaf.view, navigation = initial?.navigationGeneration;
     await this.app.workspace.revealLeaf(leaf);
-    if (leaf.view.bookPath !== path || !leaf.view.book) await leaf.view.switchBook(path, unitId, segmentId);
-    else if (unitId) await leaf.view.openUnit(unitId, true, segmentId);
-    setTimeout(() => { if (!leaf.view.closed && leaf.view instanceof ReaderView) leaf.view.resumeReading(); }, 0);
+    const view = leaf.view;
+    if (this.readerRequest !== request || !(view instanceof ReaderView) || view.closed) return;
+    if (initial instanceof ReaderView && (view !== initial || view.navigationGeneration !== navigation)) return;
+    if (view.bookPath !== path || !view.book || view.switchingBook) await view.switchBook(path, unitId, segmentId);
+    else if (unitId) await view.openUnit(unitId, true, segmentId);
+    setTimeout(() => { if (this.readerRequest === request && leaf.view === view) view.resumeReading(); }, 0);
   }
   queueSave() { clearTimeout(this.saveTimer); this.saveTimer = setTimeout(() => this.flushSave(), 250); }
   async flushSave() {
@@ -1361,10 +1630,11 @@ class XuexiguanReader extends Plugin {
     try { await this.saveChain; } catch (_) { new Notice("阅读位置未能保存，请检查知识库文件权限。"); }
   }
   onunload() {
+    this.readerRequest = null;
     clearTimeout(this.saveTimer); clearTimeout(this.sourceTimer);
     this.flushSave();
   }
 }
 
 module.exports = XuexiguanReader;
-module.exports._testing = { parseModevolLine, prepareMarkdown, validBook, liveUnit, conceptsFromUnit, splitAnnotatedMarkdown, readGuideSection, searchConcepts, rewriteImageEmbeds, resolveAsset, closestVisibleSegment, hasReadingLayout, standaloneFigureCaption, auditedFigureImage, binarySha256, explicitDescriptionRelation, relationFamily, spotlightVisible, ReaderView, markdownCodeRanges, safeBookPath, normalizeReadState, migrateLibraryData, sourceFrontmatter, unitMetadata, orderUnits, createBookIndex, VIEW_TYPE };
+module.exports._testing = { parseModevolLine, prepareMarkdown, validBook, liveUnit, conceptsFromUnit, splitAnnotatedMarkdown, readGuideSection, searchConcepts, rewriteImageEmbeds, resolveAsset, closestVisibleSegment, hasReadingLayout, standaloneFigureCaption, auditedFigureImage, binarySha256, explicitDescriptionRelation, relationFamily, spotlightVisible, ReaderView, markdownCodeRanges, safeBookPath, normalizeReadState, migrateLibraryData, sourceFrontmatter, unitMetadata, orderUnits, createBookIndex, resolveUnit, VIEW_TYPE };
